@@ -218,7 +218,18 @@ class LeproLedLight(LightEntity):
 
     # Set of special effects for quick checks
     SPECIAL_EFFECTS = set(SPECIAL_EFFECT_TO_D60_PREFIX.keys())
-    
+
+    # N1: music modes as sent by the Lepro app for N1 strips.
+    # d60 = <source 1=phone 2=strip mic><mode 2 hex>0000<sens 2 hex>0000
+    # Captured/tested 2026-12-13. HA always uses source 2 (the strip's own mic).
+    N1_MUSIC_MODE_INDEX = {
+        EFFECT_FLASH: 0, EFFECT_WAVE1: 1, EFFECT_WAVE2: 2, EFFECT_WAVE3: 3, EFFECT_WAVE4: 4,
+        EFFECT_LASER1: 5, EFFECT_LASER2: 6, EFFECT_LASER3: 7, EFFECT_LASER4: 8,
+    }
+    N1_UNITS_PER_SEGMENT = 2      # d53 LED units per app segment (N1-6: 96/48, N1-10: 160/80)
+    N1_SEGMENTS_PER_METRE = 8
+    SEGMENT_SEND_DELAY = 0.3      # seconds; batches many segment changes into one command
+
     def __init__(self, device, mqtt_client, entry_id):
         self._device = device
         # self._attr_name = device["name"]
@@ -253,8 +264,12 @@ class LeproLedLight(LightEntity):
         if self.is_b_model:
             self._effect = self.EFFECT_NONE
     
-        # store 25 segments internally; main light mirrors segment 0
-        self._segment_colors = [(255, 255, 255)] * 25  # Default all white
+        # N1: segment count depends on the model (S1-5 etc. keep 25)
+        self._num_segments, self._units_per_segment = self._segment_layout(device)
+        self._pending_send = None
+
+        # store segments internally; main light mirrors segment 0
+        self._segment_colors = [(255, 255, 255)] * self._num_segments  # Default all white
         self._sensitivity = 50  # For music mode
         
         # Initialize from device data
@@ -271,7 +286,7 @@ class LeproLedLight(LightEntity):
             rgb = self._parse_b_rgb_d5_to_rgb(device["d5"])
             if rgb:
                 self._attr_rgb_color = rgb
-                self._segment_colors = [rgb] * 25
+                self._segment_colors = [rgb] * self._num_segments
             # d3 holds value (brightness * 1000) in RGB mode for these devices
             if "d3" in device:
                 self._brightness = self._map_device_brightness(device["d3"])
@@ -394,6 +409,106 @@ class LeproLedLight(LightEntity):
         """
         model = str(self._attr_device_info.get("model", "")).upper()
         return "S2" in model
+
+    @property
+    def is_n1_model(self):
+        """N1 strips (N1-6, N1-10 ...) use hex group counts and LED-unit lengths in d50."""
+        model = str(self._attr_device_info.get("model", "")).upper()
+        return model.startswith("N1")
+
+    @staticmethod
+    def _segment_layout(device):
+        """return (segments, LED units per segment) for a device.
+        N1-<metres>: 8 app segments per metre, 2 LED units each (matches d53 96 / 160).
+        Everything else keeps the original 25 x 1 layout."""
+        series = str(device.get("series", "") or "").upper()
+        m = re.match(r"N1-(\d+)", series)
+        if m:
+            return int(m.group(1)) * LeproLedLight.N1_SEGMENTS_PER_METRE, LeproLedLight.N1_UNITS_PER_SEGMENT
+        return 25, 1
+
+    def _schedule_send(self):
+        """send once after a short pause, so a scene/script setting
+        many segments produces a single MQTT command."""
+        if self._pending_send is not None:
+            self._pending_send.cancel()
+        self._pending_send = self.hass.loop.call_later(
+            self.SEGMENT_SEND_DELAY,
+            lambda: self.hass.async_create_task(self._flush_send()),
+        )
+
+    async def _flush_send(self):
+        self._pending_send = None
+        try:
+            if self._effect in self.SPECIAL_EFFECTS:
+                await self._send_special_effect_command(self._effect)
+            else:
+                self._mode = 2
+                await self._send_effect_command()
+        except Exception as e:
+            _LOGGER.error("Error sending batched segment update for %s: %s", self.name, e)
+
+    def _write_all_states(self):
+        self.async_write_ha_state()
+        try:
+            for seg in self.hass.data[DOMAIN][self._entry_id].get('segments', {}).get(self._did, []):
+                try:
+                    seg.async_write_ha_state()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    async def async_set_pattern(self, colors, layout="blocks", block_size=1, effect=None,
+                                speed=None, brightness_pct=None, sensitivity=None):
+        """entity action lepro_led.set_pattern.
+        colors: list of '#RRGGBB'/'RRGGBB' strings or [r, g, b] lists.
+        layout 'blocks' spreads the colours evenly along the strip;
+        'repeat' cycles them, block_size segments per colour."""
+        if self.is_b_model:
+            raise ValueError("set_pattern is only supported on segmented strips")
+        rgb_list = []
+        for c in colors:
+            if isinstance(c, str):
+                h = c.strip().lstrip("#")
+                if not re.fullmatch(r"[0-9A-Fa-f]{6}", h):
+                    raise ValueError(f"Invalid colour: {c}")
+                rgb_list.append((int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)))
+            else:
+                r, g, b = (int(v) for v in c)
+                rgb_list.append((max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))))
+        if not rgb_list:
+            raise ValueError("At least one colour is required")
+        if effect is not None and effect != self.EFFECT_SOLID and effect not in (self._attr_effect_list or []):
+            raise ValueError(f"Unknown effect '{effect}'. Valid: {', '.join(self._attr_effect_list or [])}")
+
+        n = len(rgb_list)
+        total = self._num_segments
+        if layout == "repeat":
+            size = max(1, int(block_size))
+            segs = [rgb_list[(i // size) % n] for i in range(total)]
+        else:
+            segs = [rgb_list[min(n - 1, i * n // total)] for i in range(total)]
+
+        self._segment_colors = segs
+        self._attr_rgb_color = segs[0]
+        self._is_on = True
+        if brightness_pct is not None:
+            self._brightness = max(1, round(float(brightness_pct) * 255 / 100))
+        if speed is not None:
+            self._speed = float(speed)
+        if sensitivity is not None:
+            self._sensitivity = float(sensitivity)
+        if effect is not None:
+            self._effect = self.EFFECT_NONE if effect == self.EFFECT_SOLID else effect
+        elif self._effect in self.SPECIAL_EFFECTS:
+            self._effect = self.EFFECT_NONE
+
+        if self._pending_send is not None:
+            self._pending_send.cancel()
+            self._pending_send = None
+        await self._flush_send()
+        self._write_all_states()
 
     @property
     def has_cct(self):
@@ -554,8 +669,17 @@ class LeproLedLight(LightEntity):
             sens_percent = max(0, min(100, int(sens_percent)))
 
             # map prefix to effect
-            prefix_map = {v: k for k, v in self.SPECIAL_EFFECT_TO_D60_PREFIX.items()}
-            effect = prefix_map.get(prefix)
+            if self.is_n1_model:
+                # N1: <source><mode 2 hex>0000 - accept either source digit
+                try:
+                    idx = int(prefix[1:3], 16)
+                except Exception:
+                    idx = -1
+                idx_map = {v: k for k, v in self.N1_MUSIC_MODE_INDEX.items()}
+                effect = idx_map.get(idx)
+            else:
+                prefix_map = {v: k for k, v in self.SPECIAL_EFFECT_TO_D60_PREFIX.items()}
+                effect = prefix_map.get(prefix)
 
             return sens_percent, effect
         except Exception:
@@ -683,7 +807,7 @@ class LeproLedLight(LightEntity):
                 self._attr_color_mode = ColorMode.RGB
             if not self.is_b_model:
                 # set all segment colors to the main color
-                self._segment_colors = [tuple(int(c) for c in rgb_color)] * 25
+                self._segment_colors = [tuple(int(c) for c in rgb_color)] * self._num_segments
         
         if ATTR_EFFECT in kwargs:
             self._effect = effect
@@ -761,14 +885,15 @@ class LeproLedLight(LightEntity):
                 else:
                     groups.append([col, 1])
 
-        # normalize/truncate/extend to ensure 25 segments
+        # normalize/truncate/extend to ensure the model's segment count (25 unless patched model)
+        nseg = self._num_segments
         total = sum(g[1] for g in groups)
-        if total != 25:
-            if total < 25:
-                groups[-1][1] += (25 - total)
+        if total != nseg:
+            if total < nseg:
+                groups[-1][1] += (nseg - total)
             else:
-                while sum(g[1] for g in groups) > 25:
-                    excess = sum(g[1] for g in groups) - 25
+                while sum(g[1] for g in groups) > nseg:
+                    excess = sum(g[1] for g in groups) - nseg
                     if groups[-1][1] > excess:
                         groups[-1][1] -= excess
                     else:
@@ -783,9 +908,10 @@ class LeproLedLight(LightEntity):
         colors_str = ''.join(colors_parts)
 
         # build lengths string (each as 4-hex uppercase)
+        # N1: lengths are LED units (segments x units_per_segment)
         lengths_parts = []
         for (_, count) in groups:
-            lengths_parts.append(f"{count:04X}")
+            lengths_parts.append(f"{count * self._units_per_segment:04X}")
         lengths_str = ''.join(lengths_parts)
 
         # build effect tail (reuse your existing logic)
@@ -804,7 +930,11 @@ class LeproLedLight(LightEntity):
             effect = "100640000E1" + "C2O6" + self._speed_to_hex(self._speed)
 
         # Compose the grouped d50
-        d50 = f"N01:P1000{num_groups}{colors_str}F21000{num_groups}{lengths_str}U3V3{effect};"
+        if self.is_n1_model:
+            # N1: group count is 4-digit hex (P1 + 0030 for 48 groups)
+            d50 = f"N01:P1{num_groups:04X}{colors_str}F21{num_groups:04X}{lengths_str}U3V3{effect};"
+        else:
+            d50 = f"N01:P1000{num_groups}{colors_str}F21000{num_groups}{lengths_str}U3V3{effect};"
         return d50
 
 
@@ -815,9 +945,38 @@ class LeproLedLight(LightEntity):
             self._effect = self.EFFECT_NONE
             self._speed = 50
 
+            n1_match = re.match(r"N01:P1([0-9A-F]{4})", d50_str) if self.is_n1_model else None
             # Find P1000 block and F21000 marker
             p_idx = d50_str.find('P1000')
-            if p_idx == -1:
+            if n1_match:
+                # N1: P1<n 4hex><n x RRGGBB>F21<n 4hex><n x len 4hex, LED units>
+                n = int(n1_match.group(1), 16)
+                pos = n1_match.end()
+                colors_hex = d50_str[pos:pos + 6 * n]
+                pos += 6 * n
+                if len(colors_hex) != 6 * n or d50_str[pos:pos + 3] != "F21":
+                    raise ValueError("Malformed N1 d50 colour block")
+                pos += 3 + 4  # skip F21 + repeated count
+                lengths_hex = d50_str[pos:pos + 4 * n]
+                if len(lengths_hex) != 4 * n:
+                    raise ValueError("Malformed N1 d50 length block")
+                colors_rgb = [
+                    (int(colors_hex[i*6:i*6+2], 16), int(colors_hex[i*6+2:i*6+4], 16), int(colors_hex[i*6+4:i*6+6], 16))
+                    for i in range(n)
+                ]
+                lengths = [int(lengths_hex[i*4:(i+1)*4], 16) for i in range(n)]
+                # expand to LED units, then sample one per segment
+                units = []
+                for col, cnt in zip(colors_rgb, lengths):
+                    units.extend([col] * cnt)
+                if not units:
+                    units = [(255, 255, 255)]
+                ups = self._units_per_segment
+                self._segment_colors = [
+                    units[min(len(units) - 1, i * ups)] for i in range(self._num_segments)
+                ]
+                self._attr_rgb_color = self._segment_colors[0]
+            elif p_idx == -1:
                 # fallback: try single-color old format
                 match = re.search(r'P10001([0-9A-F]{6})', d50_str)
                 if match:
@@ -883,25 +1042,29 @@ class LeproLedLight(LightEntity):
                 self._attr_rgb_color = self._segment_colors[0]
 
             # Parse effect and speed as before
-            if "000640000E1" in d50_str:
+            # N1: only look at the effect tail, so colour hex can't false-match
+            eff_src = d50_str
+            if self.is_n1_model and "U3V3" in d50_str:
+                eff_src = d50_str[d50_str.rfind("U3V3"):]
+            if "000640000E1" in eff_src:
                 self._effect = self.EFFECT_NONE
-            elif breath_match := re.search(r'000640000E4([0-9A-F]{4})0000[0-9A-F]{4}1664', d50_str):
+            elif breath_match := re.search(r'000640000E4([0-9A-F]{4})0000[0-9A-F]{4}1664', eff_src):
                 self._effect = self.EFFECT_BREATH
                 speed_hex = breath_match.group(1)
                 self._speed = self._hex_to_speed(speed_hex)
-            elif gradient_match := re.search(r'100640000E3([0-9A-F]{4})C2O6[0-9A-F]{4}', d50_str):
+            elif gradient_match := re.search(r'100640000E3([0-9A-F]{4})C2O6[0-9A-F]{4}', eff_src):
                 self._effect = self.EFFECT_GRADIENT
                 speed_hex = gradient_match.group(1)
                 self._speed = self._hex_to_speed(speed_hex)
-            elif clockwise_match := re.search(r'00164([0-9A-F]{4})E1', d50_str):
+            elif clockwise_match := re.search(r'00164([0-9A-F]{4})E1', eff_src):
                 self._effect = self.EFFECT_CLOCKWISE
                 speed_hex = clockwise_match.group(1)
                 self._speed = self._hex_to_speed(speed_hex)
-            elif counter_match := re.search(r'00264([0-9A-F]{4})E1', d50_str):
+            elif counter_match := re.search(r'00264([0-9A-F]{4})E1', eff_src):
                 self._effect = self.EFFECT_COUNTERCLOCKWISE
                 speed_hex = counter_match.group(1)
                 self._speed = self._hex_to_speed(speed_hex)
-            elif circular_match := re.search(r'100640000E1C2O6([0-9A-F]{4})', d50_str):
+            elif circular_match := re.search(r'100640000E1C2O6([0-9A-F]{4})', eff_src):
                 self._effect = self.EFFECT_CIRCULAR
                 speed_hex = circular_match.group(1)
                 self._speed = self._hex_to_speed(speed_hex)
@@ -920,7 +1083,7 @@ class LeproLedLight(LightEntity):
         except Exception as e:
             _LOGGER.error("Error parsing d50: %s (d50=%r)", e, d50_str)
             # fallback
-            self._segment_colors = [(255, 255, 255)] * 25
+            self._segment_colors = [(255, 255, 255)] * self._num_segments
             self._attr_rgb_color = (255, 255, 255)
             self._speed = 50
 
@@ -942,7 +1105,11 @@ class LeproLedLight(LightEntity):
            Uses self._sensitivity as 0..100 percent and encodes to 0x00..0x63.
         """
         try:
-            prefix = self.SPECIAL_EFFECT_TO_D60_PREFIX.get(effect)
+            if self.is_n1_model and effect in self.N1_MUSIC_MODE_INDEX:
+                # N1: source 2 = strip's own mic, app format "2MM0000"
+                prefix = f"2{self.N1_MUSIC_MODE_INDEX[effect]:02X}0000"
+            else:
+                prefix = self.SPECIAL_EFFECT_TO_D60_PREFIX.get(effect)
             if not prefix:
                 _LOGGER.error("Unknown special effect: %s", effect)
                 return
@@ -1081,6 +1248,10 @@ class LeproSegmentLight(LightEntity):
         self._attr_color_mode = parent._attr_color_mode
         self._attr_supported_color_modes = parent._attr_supported_color_modes
         self._attr_supported_features = LightEntityFeature.EFFECT
+        # N1: same effect list as the strip, hidden from auto dashboards
+        self._attr_effect_list = getattr(parent, "_attr_effect_list", None)
+        if parent.is_n1_model:
+            self._attr_entity_registry_visible_default = False
 
     # placeholder usato nei JSON: {index}
     @property
@@ -1131,6 +1302,17 @@ class LeproSegmentLight(LightEntity):
                 self._parent._attr_rgb_color = tuple(int(c) for c in new_color)
             # send updated d50 via parent
 
+        if self._parent.is_n1_model:
+            # N1: effect via a segment (so scenes of segments restore it),
+            # and batch all segment changes into one command
+            if ATTR_EFFECT in kwargs:
+                eff = kwargs[ATTR_EFFECT]
+                self._parent._effect = self._parent.EFFECT_NONE if eff == self._parent.EFFECT_SOLID else eff
+            self._parent._is_on = True
+            self._parent._schedule_send()
+            self._parent._write_all_states()
+            return
+
         try:
             if self._parent._effect in self._parent.SPECIAL_EFFECTS:
                 # Restore old behavior: do not force-exit special effects on segment changes
@@ -1156,6 +1338,10 @@ class LeproSegmentLight(LightEntity):
     async def async_turn_off(self, **kwargs):
         """Turning off a single segment maps to turning off the parent device."""
         await self._parent.async_turn_off(**kwargs)
+
+    async def async_set_pattern(self, **kwargs):
+        """set_pattern on a segment applies to its whole strip."""
+        await self._parent.async_set_pattern(**kwargs)
 
 
 async def download_cert_file(session, url, path, headers):
@@ -1340,10 +1526,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         device_entity_map[str(device['did'])] = entity
 
         # If this is a segmented series (S1-5) create 25 segment lights
+        # N1: N1 strips get one light per app segment (N1-6: 48, N1-10: 80)
         series = device.get("series", "") or ""
-        if "S1-5" in series:
+        if "S1-5" in series or entity.is_n1_model:
             segs = []
-            for idx in range(25):
+            for idx in range(entity._num_segments):
                 seg_entity = LeproSegmentLight(entity, idx)
                 entities.append(seg_entity)
                 segs.append(seg_entity)
@@ -1530,6 +1717,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     }
     
     async_add_entities(entities)
+
+    # lepro_led.set_pattern entity action (colours + effect + speed in one command)
+    from homeassistant.helpers import entity_platform
+    import voluptuous as vol
+    import homeassistant.helpers.config_validation as cv
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        "set_pattern",
+        {
+            vol.Required("colors"): vol.All(cv.ensure_list, [vol.Any(cv.string, vol.All(cv.ensure_list, [vol.Coerce(int)]))]),
+            vol.Optional("layout", default="blocks"): vol.In(["blocks", "repeat"]),
+            vol.Optional("block_size", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=80)),
+            vol.Optional("effect"): cv.string,
+            vol.Optional("speed"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+            vol.Optional("brightness_pct"): vol.All(vol.Coerce(float), vol.Range(min=1, max=100)),
+            vol.Optional("sensitivity"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+        },
+        "async_set_pattern",
+    )
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload MQTT client and entities."""
