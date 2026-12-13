@@ -114,7 +114,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, ["light", "number", "switch"])
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id)
-        if not hass.data[DOMAIN]:
-            hass.services.async_remove(DOMAIN, SERVICE_SEND_DEBUG_COMMAND)
-            hass.services.async_remove(DOMAIN, SERVICE_REQUEST_DEBUG_STATE)
+        # debug services are registered once in async_setup and are not
+        # re-registered on re-enable, so they are no longer removed here.
     return unload_ok

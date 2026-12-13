@@ -47,3 +47,78 @@ request_debug_state:
         ["d1", "d2", "d3", "online"]
       selector:
         object:
+
+# Multi-colour patterns for segmented strips (tested on N1-6 and N1-10)
+set_pattern:
+  name: Set pattern
+  description: Set a multi-colour pattern (and optionally effect, speed, brightness) on Lepro strips in one command.
+  target:
+    entity:
+      integration: lepro_led
+      domain: light
+  fields:
+    colors:
+      name: Colours
+      description: List of colours as hex ("FF0000" / "#FF0000") or [r, g, b].
+      required: true
+      example: '["FF0000", "00FF00", "FFFFFF"]'
+      selector:
+        object:
+    layout:
+      name: Layout
+      description: blocks = spread colours evenly along the strip; repeat = cycle them.
+      default: blocks
+      selector:
+        select:
+          options:
+            - blocks
+            - repeat
+    block_size:
+      name: Block size
+      description: For repeat layout, how many segments each colour covers.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 80
+    effect:
+      name: Effect
+      description: none, breath, gradient, clockwise (left forward), counterclockwise (right forward), circular, or a music mode (flash, wave_1-4, laser_1-4).
+      selector:
+        select:
+          options:
+            - none
+            - breath
+            - gradient
+            - clockwise
+            - counterclockwise
+            - circular
+            - flash
+            - wave_1
+            - wave_2
+            - wave_3
+            - wave_4
+            - laser_1
+            - laser_2
+            - laser_3
+            - laser_4
+    speed:
+      name: Speed
+      description: Effect speed 0-100 (higher = faster; 0 = stopped).
+      selector:
+        number:
+          min: 0
+          max: 100
+    brightness_pct:
+      name: Brightness
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+    sensitivity:
+      name: Music sensitivity
+      selector:
+        number:
+          min: 0
+          max: 100
